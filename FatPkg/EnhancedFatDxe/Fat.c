@@ -360,11 +360,13 @@ FatDriverBindingStart (
   IN EFI_DEVICE_PATH_PROTOCOL     *RemainingDevicePath
   )
 {
-  EFI_STATUS             Status;
-  EFI_BLOCK_IO_PROTOCOL  *BlockIo;
-  EFI_DISK_IO_PROTOCOL   *DiskIo;
-  EFI_DISK_IO2_PROTOCOL  *DiskIo2;
-  BOOLEAN                LockedByMe;
+  EFI_STATUS                       Status;
+  EFI_STATUS                       FileSystemStatus;
+  EFI_BLOCK_IO_PROTOCOL            *BlockIo;
+  EFI_DISK_IO_PROTOCOL             *DiskIo;
+  EFI_DISK_IO2_PROTOCOL            *DiskIo2;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *FileSystem;
+  BOOLEAN                          LockedByMe;
 
   LockedByMe = FALSE;
   //
@@ -378,6 +380,43 @@ FatDriverBindingStart (
 
   Status = InitializeUnicodeCollationSupport (This->DriverBindingHandle);
   if (EFI_ERROR (Status)) {
+    goto Exit;
+  }
+
+  //
+  // Avoid probing a controller already served by another file system provider.
+  // It is checked again after a failed allocation to handle reentrant media changes.
+  //
+  FileSystem       = NULL;
+  FileSystemStatus = gBS->OpenProtocol (
+                            ControllerHandle,
+                            &gEfiSimpleFileSystemProtocolGuid,
+                            (VOID **)&FileSystem,
+                            This->DriverBindingHandle,
+                            ControllerHandle,
+                            EFI_OPEN_PROTOCOL_GET_PROTOCOL
+                            );
+  if (EFI_ERROR (FileSystemStatus)) {
+    if (FileSystemStatus != EFI_UNSUPPORTED) {
+      DEBUG ((
+        DEBUG_ERROR,
+        "%a: Controller=%p, file system lookup failed: %r\n",
+        __func__,
+        ControllerHandle,
+        FileSystemStatus
+        ));
+      Status = FileSystemStatus;
+      goto Exit;
+    }
+  } else if ((FileSystem != NULL) && (FileSystem->OpenVolume != FatOpenVolume)) {
+    DEBUG ((
+      DEBUG_WARN,
+      "%a: Controller=%p has a non-FAT file system at %p. Skipping FAT probe.\n",
+      __func__,
+      ControllerHandle,
+      FileSystem
+      ));
+    Status = EFI_UNSUPPORTED;
     goto Exit;
   }
 
@@ -429,30 +468,58 @@ FatDriverBindingStart (
   //
   // When the media changes on a device it will Reinstall the BlockIo interface.
   // This will cause a call to our Stop(), and a subsequent reentrant call to our
-  // Start() successfully. We should leave the device open when this happen.
+  // Start() successfully. Leave the device open only if the existing file system
+  // belongs to this driver (not another file system provider).
   //
   if (EFI_ERROR (Status)) {
-    Status = gBS->OpenProtocol (
-                    ControllerHandle,
-                    &gEfiSimpleFileSystemProtocolGuid,
-                    NULL,
-                    This->DriverBindingHandle,
-                    ControllerHandle,
-                    EFI_OPEN_PROTOCOL_TEST_PROTOCOL
-                    );
-    if (EFI_ERROR (Status)) {
+    FileSystem       = NULL;
+    FileSystemStatus = gBS->OpenProtocol (
+                              ControllerHandle,
+                              &gEfiSimpleFileSystemProtocolGuid,
+                              (VOID **)&FileSystem,
+                              This->DriverBindingHandle,
+                              ControllerHandle,
+                              EFI_OPEN_PROTOCOL_GET_PROTOCOL
+                              );
+    DEBUG ((
+      DEBUG_INFO,
+      "%a: Controller=%p, FatAllocateVolume=%r, FileSystemStatus=%r, FileSystem=%p\n",
+      __func__,
+      ControllerHandle,
+      Status,
+      FileSystemStatus,
+      FileSystem
+      ));
+    if (!EFI_ERROR (FileSystemStatus) &&
+        (FileSystem != NULL) &&
+        (FileSystem->OpenVolume == FatOpenVolume))
+    {
+      Status = EFI_SUCCESS;
+    } else {
+      if (!EFI_ERROR (FileSystemStatus) && (FileSystem != NULL)) {
+        DEBUG ((
+          DEBUG_WARN,
+          "%a: Controller=%p has a non-FAT file system at %p. Releasing Disk I/O.\n",
+          __func__,
+          ControllerHandle,
+          FileSystem
+          ));
+      }
+
       gBS->CloseProtocol (
              ControllerHandle,
              &gEfiDiskIoProtocolGuid,
              This->DriverBindingHandle,
              ControllerHandle
              );
-      gBS->CloseProtocol (
-             ControllerHandle,
-             &gEfiDiskIo2ProtocolGuid,
-             This->DriverBindingHandle,
-             ControllerHandle
-             );
+      if (DiskIo2 != NULL) {
+        gBS->CloseProtocol (
+               ControllerHandle,
+               &gEfiDiskIo2ProtocolGuid,
+               This->DriverBindingHandle,
+               ControllerHandle
+               );
+      }
     }
   }
 
@@ -508,6 +575,13 @@ FatDriverBindingStop (
                   );
 
   if (!EFI_ERROR (Status)) {
+    DEBUG ((
+      DEBUG_INFO,
+      "%a: Controller=%p, FileSystem=%p\n",
+      __func__,
+      ControllerHandle,
+      FileSystem
+      ));
     Volume  = VOLUME_FROM_VOL_INTERFACE (FileSystem);
     DiskIo2 = Volume->DiskIo2;
     Status  = FatAbandonVolume (Volume);
